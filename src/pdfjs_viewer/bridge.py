@@ -1,13 +1,31 @@
 """JavaScript-Python bridge for PDF.js communication via QWebChannel."""
 
 import base64
+import functools
 import json
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Signal, Slot
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from .ui_translations import get_translations
+
+
+def _trusted_only(default=None):
+    """Ignore a bridge call unless it comes from the bundled PDF.js viewer page.
+
+    The QWebChannel transport is available to whatever page is loaded in the
+    web view. Without this check a foreign page (HTML, XML, ...) could call the
+    bridge, e.g. to put data on the clipboard or hand files to the print handler.
+    """
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(self, *args, **kwargs):
+            if not self._is_trusted():
+                return default
+            return func(self, *args, **kwargs)
+        return wrapper
+    return decorator
 
 
 class PDFJavaScriptBridge(QObject):
@@ -41,8 +59,24 @@ class PDFJavaScriptBridge(QObject):
         super().__init__(parent)
         self._parent_widget = parent
         self.tr = get_translations()  # Load UI translations
+        # Set by the backend: returns True while the bundled PDF.js viewer is shown.
+        self._trust_check: Optional[Callable[[], bool]] = None
+
+    def set_trust_check(self, check: Callable[[], bool]) -> None:
+        """Register the callable that tells whether the current page is trusted."""
+        self._trust_check = check
+
+    def _is_trusted(self) -> bool:
+        """True if calls are currently allowed (no check registered = allowed)."""
+        if self._trust_check is None:
+            return True
+        try:
+            return bool(self._trust_check())
+        except Exception:
+            return False
 
     @Slot(str, str)
+    @_trusted_only(None)
     def save_pdf(self, data_base64: str, filename: str):
         """Called from JavaScript when save button is clicked.
 
@@ -62,6 +96,7 @@ class PDFJavaScriptBridge(QObject):
             self.error_occurred.emit(error_msg)
 
     @Slot(str)
+    @_trusted_only(None)
     def print_pdf(self, data_base64: str):
         """Called from JavaScript before printing.
 
@@ -78,6 +113,7 @@ class PDFJavaScriptBridge(QObject):
             self.error_occurred.emit(f"Print error: {str(e)}")
 
     @Slot(result=str)
+    @_trusted_only("")
     def load_pdf_dialog(self) -> str:
         """Called from JavaScript when load button is clicked.
 
@@ -104,6 +140,7 @@ class PDFJavaScriptBridge(QObject):
             return ""
 
     @Slot(str)
+    @_trusted_only(None)
     def load_pdf_from_dialog(self, file_path: str):
         """Called from JavaScript to load a PDF file selected from dialog.
 
@@ -119,6 +156,7 @@ class PDFJavaScriptBridge(QObject):
             self.error_occurred.emit(f"Load error: {str(e)}")
 
     @Slot()
+    @_trusted_only(None)
     def request_open_pdf(self):
         """Called from JavaScript when PDF.js load button is clicked.
 
@@ -130,6 +168,7 @@ class PDFJavaScriptBridge(QObject):
         self.open_pdf_requested.emit()
 
     @Slot()
+    @_trusted_only(None)
     def request_print_pdf(self):
         """Called from JavaScript when PDF.js print button is clicked.
 
@@ -141,6 +180,7 @@ class PDFJavaScriptBridge(QObject):
         self.print_pdf_requested.emit()
 
     @Slot(result=str)
+    @_trusted_only("")
     def load_stamp_dialog(self) -> str:
         """Called from JavaScript when stamp image load is clicked.
 
@@ -167,6 +207,7 @@ class PDFJavaScriptBridge(QObject):
             return ""
 
     @Slot(str)
+    @_trusted_only(None)
     def notify_pdf_loaded(self, metadata_json: str):
         """Called from JavaScript when PDF loads successfully.
 
@@ -181,6 +222,7 @@ class PDFJavaScriptBridge(QObject):
             self.error_occurred.emit(f"Metadata parse error: {str(e)}")
 
     @Slot()
+    @_trusted_only(None)
     def notify_save_started(self):
         """Called from JavaScript when performDownload() begins processing.
 
@@ -191,6 +233,7 @@ class PDFJavaScriptBridge(QObject):
         self.save_started.emit()
 
     @Slot()
+    @_trusted_only(None)
     def notify_annotation_changed(self):
         """Called from JavaScript when annotations are modified.
 
@@ -200,6 +243,7 @@ class PDFJavaScriptBridge(QObject):
         self.annotation_changed.emit()
 
     @Slot(int, int)
+    @_trusted_only(None)
     def notify_page_changed(self, current_page: int, total_pages: int):
         """Called from JavaScript when page changes.
 
@@ -210,6 +254,7 @@ class PDFJavaScriptBridge(QObject):
         self.page_changed.emit(current_page, total_pages)
 
     @Slot(str)
+    @_trusted_only(None)
     def notify_error(self, error: str):
         """Called from JavaScript on errors.
 
@@ -219,6 +264,7 @@ class PDFJavaScriptBridge(QObject):
         self.error_occurred.emit(error)
 
     @Slot(str, result=bool)
+    @_trusted_only(False)
     def open_external_link(self, url: str) -> bool:
         """Called from JavaScript when external link is clicked.
 
@@ -245,6 +291,7 @@ class PDFJavaScriptBridge(QObject):
             return False
 
     @Slot(result=str)
+    @_trusted_only("")
     def get_theme(self) -> str:
         """Called from JavaScript to get current theme.
 
@@ -256,6 +303,7 @@ class PDFJavaScriptBridge(QObject):
         return "light"
 
     @Slot(str)
+    @_trusted_only(None)
     def copyToClipboard(self, text: str):
         """Called from JavaScript to copy text to system clipboard.
 
@@ -275,6 +323,7 @@ class PDFJavaScriptBridge(QObject):
             self.error_occurred.emit(error_msg)
 
     @Slot(str)
+    @_trusted_only(None)
     def push_pdf_data(self, data_base64: str):
         """Called from JavaScript to push PDF data for saving.
 

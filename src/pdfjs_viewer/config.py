@@ -86,11 +86,19 @@ class PDFSecurityConfig:
     """Security settings for the PDF viewer.
 
     Controls external link access, remote content loading, and link confirmation.
-    Note: JavaScript is always enabled (required for PDF.js viewer).
+    JavaScript of the viewer page itself is always enabled (PDF.js needs it).
     Chromium sandbox is controlled globally via stability.configure_global_stability().
+
+    Since 1.5.0 everything the viewer does not need is switched off by default.
+    The options marked "WARNING" below re-enable capabilities that widen the
+    attack surface; only change them if you understand the consequences.
     """
     allow_external_links: bool = False
     confirm_before_external_link: bool = True  # Show confirmation dialog before opening
+
+    # Blocks every request to http(s):// and ws(s):// from the viewer page.
+    # WARNING when set to False: a PDF (or the viewer) may then contact remote
+    # servers, which can reveal that and when a document was opened.
     block_remote_content: bool = True
 
     # Allowed protocols for links
@@ -98,7 +106,8 @@ class PDFSecurityConfig:
         default_factory=lambda: ["http", "https"]
     )
 
-    # Content Security Policy (optional custom CSP)
+    # Content Security Policy (optional custom CSP). Currently not applied;
+    # the bundled viewer.html ships its own CSP.
     custom_csp: str = None
 
     # Optional custom URL opener. Receives a QUrl and is responsible for
@@ -107,6 +116,60 @@ class PDFSecurityConfig:
     # environments transparently. Set this only when you need application-
     # specific behaviour beyond what the default provides.
     open_url_handler: Optional[Callable] = None
+
+    # WARNING: Allows the internal QWebEngineView to display pages other than
+    # the bundled PDF.js viewer (e.g. when the host application calls
+    # backend.web_view.setUrl() with its own HTML, XML or image files).
+    # Such pages run with JavaScript enabled and with access to local files,
+    # and they could reach the Python bridge. Never enable this for content
+    # from untrusted sources - display such files in a separate, locked-down
+    # QWebEngineView instead. Default: False (since 1.5.0).
+    allow_foreign_pages: bool = False
+
+    # Restricts file:// requests of the viewer page to the PDF.js installation
+    # and the PDF that is currently loaded.
+    # WARNING when set to False: any script running in the viewer page can
+    # read every local file the user can read. Default: True (since 1.5.0).
+    restrict_file_access: bool = True
+
+    # Enables PDF.js scripting, i.e. JavaScript embedded in PDF documents
+    # (form calculations, field validation, formatting). PDF.js executes it
+    # in a sandbox, but it is code supplied by the document author.
+    # WARNING: only enable this if you need interactive PDF forms with
+    # embedded logic. Default: False (since 1.5.0; the "form" preset enables it).
+    enable_pdf_scripting: bool = False
+
+    def weakened_options(self) -> List[str]:
+        """Return warning texts for every option that weakens the defaults."""
+        warnings_list = []
+        if self.allow_foreign_pages:
+            warnings_list.append(
+                "allow_foreign_pages=True: the viewer's web view may display "
+                "arbitrary pages with JavaScript and local file access. "
+                "Do not load untrusted content.")
+        if not self.restrict_file_access:
+            warnings_list.append(
+                "restrict_file_access=False: scripts in the viewer page can read "
+                "any local file the user can read.")
+        if self.enable_pdf_scripting:
+            warnings_list.append(
+                "enable_pdf_scripting=True: JavaScript embedded in PDF documents "
+                "will be executed (sandboxed by PDF.js).")
+        if not self.block_remote_content:
+            warnings_list.append(
+                "block_remote_content=False: the viewer page may contact remote "
+                "servers (http, https, ws, wss).")
+        return warnings_list
+
+    def warn_if_weakened(self) -> None:
+        """Emit a UserWarning for every option that weakens the defaults.
+
+        Called by the backend when a viewer is created, so it also covers
+        options changed after construction (e.g. via ConfigPresets.custom()).
+        """
+        import warnings
+        for text in self.weakened_options():
+            warnings.warn(f"PDFSecurityConfig.{text}", UserWarning, stacklevel=2)
 
 
 @dataclass
@@ -178,7 +241,7 @@ class ConfigPresets:
         - readonly: View-only with maximum security
         - simple: Basic viewing with print/save
         - annotation: Full editing and annotation tools
-        - form: PDF form filling (with JavaScript support)
+        - form: PDF form filling (with PDF scripting enabled)
         - kiosk: Public terminal/display mode
         - safer: Maximum stability for embedded systems
         - unrestricted: Full PDF.js, no restrictions (default)
@@ -392,6 +455,8 @@ class ConfigPresets:
                 confirm_before_external_link=True,
                 block_remote_content=True,
                 allowed_protocols=[],
+                # Form calculations/validation need PDF scripting.
+                enable_pdf_scripting=True,
             ),
             auto_open_folder_on_save=True,
             disable_context_menu=True,

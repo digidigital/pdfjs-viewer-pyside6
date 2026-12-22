@@ -15,7 +15,7 @@ Support the project: [Buy me a pizza!](https://buymeacoffee.com/digidigital) �
 - 🎨 **Theme Support** - Automatic light/dark mode following system preferences
 - 📄 **Blank Page Support** - Show empty viewer with `show_blank_page()`
 - ⚙️ **Viewer Options** - Control page, zoom, and sidebar when loading PDFs
-- 🔒 **Security** - Suppress external links
+- 🔒 **Security** - Secure by default: only the PDF.js viewer is shown, no network access, restricted local file access, no PDF JavaScript; external links suppressed or confirmed
 - 🎛️ **Feature Control** - Enable/disable specific UI features
 - 💾 **Unsaved Changes Protection** - Prompt, auto-save, or ignore unsaved annotations
 - 🌍 **Localization** - 21+ languages for print and save dialogs
@@ -134,12 +134,41 @@ config = PDFViewerConfig(security=security)
 viewer = PDFViewerWidget(config=config)
 ```
 
+#### Secure by default (since 1.5.0)
+
+The viewer switches off everything PDF.js does not need. Out of the box:
+
+- **Only the bundled PDF.js viewer is shown.** The internal `QWebEngineView` refuses to navigate to any other page, including `backend.web_view.setUrl(...)` calls by the host application. Refused navigations are reported via `error_occurred`.
+- **The Python bridge only answers the PDF.js viewer.** Calls coming from any other page are ignored, and the bridge scripts are injected only into the viewer.
+- **No network access.** A request interceptor blocks `http`, `https`, `ws`, `wss` and `ftp` requests while `block_remote_content=True`. WebSocket handshakes are blocked as well; Qt's `LocalContentCanAccessRemoteUrls` setting does not cover them.
+- **Restricted local file access.** The viewer page may read only the PDF.js installation and the PDF that is currently loaded.
+- **No PDF JavaScript.** Scripts embedded in PDF documents (form calculations, validation) are not executed.
+- **Unneeded browser features are off:** plugins, Chromium's own PDF viewer, WebGL, accelerated 2D canvas, LocalStorage, clipboard reading by scripts, opening windows, screen capture, DNS prefetch, hyperlink auditing, and fullscreen unless `presentation_mode=True`. Every permission request (camera, microphone, geolocation, ...) is denied. Scripts may write to the clipboard (PDF.js needs this for Ctrl+A, Ctrl+C), but cannot read it.
+
+You can turn individual capabilities back on. Each of these options **weakens security** and makes the viewer emit a `UserWarning` when it is created:
+
+```python
+security = PDFSecurityConfig(
+    # WARNING: lets the internal web view display arbitrary pages with
+    # JavaScript and local file access. Never use it for untrusted content.
+    allow_foreign_pages=False,
+    # WARNING: False lets scripts in the viewer page read every local file.
+    restrict_file_access=True,
+    # WARNING: executes JavaScript embedded in PDF documents (sandboxed by PDF.js).
+    enable_pdf_scripting=False,
+    # WARNING: False lets the viewer page contact remote servers.
+    block_remote_content=True,
+)
+```
+
+> **Displaying other file types:** do not reuse `viewer.backend.web_view` to show HTML, XML, images or other files, least of all files from untrusted sources. Up to 1.4.0 this was possible, and it ran those files with JavaScript and local file access enabled. Use a separate `QWebEngineView` with its own profile instead, and switch off JavaScript, `LocalContentCanAccessFileUrls` and `LocalContentCanAccessRemoteUrls` there.
+
 ### Custom PDF.js
 
 You can initialize the widget with a customized version of PDF.js
 ```python
 viewer = PDFViewerWidget(
-    pdfjs_path="/path/to/custom/pdfjs-6.4.299-legacy-dist"
+    pdfjs_path="/path/to/custom/pdfjs-6.5.438-legacy-dist"
 )
 ```
 This "should" work fine for minor releases or cosmetic changes and will most likely break for major releases.
@@ -224,10 +253,15 @@ PDFSecurityConfig(
     confirm_before_external_link: bool = True,  # Show confirmation dialog before opening
     block_remote_content: bool = True,
     allowed_protocols: List[str] = ["http", "https"],
-    custom_csp: str = None,  # Optional custom Content Security Policy
+    custom_csp: str = None,  # Currently not applied; viewer.html ships its own CSP
     open_url_handler: Optional[Callable] = None,  # Custom URL opener; None = built-in safe opener
+    allow_foreign_pages: bool = False,   # WARNING if True: web view may show other pages
+    restrict_file_access: bool = True,   # WARNING if False: page may read any local file
+    enable_pdf_scripting: bool = False,  # WARNING if True: run JavaScript embedded in PDFs
 )
 ```
+
+`weakened_options()` returns a description of every option that weakens the defaults; `warn_if_weakened()` emits them as `UserWarning`s (the viewer calls it on creation).
 
 #### PDFViewerConfig
 
@@ -397,7 +431,7 @@ Optimized for PDF form completion.
 viewer = PDFViewerWidget(preset="form")
 ```
 
-**Features:** Text input, signatures, no external links
+**Features:** Text input, signatures, no external links, PDF scripting enabled (`enable_pdf_scripting=True`, so form calculations and validation work; emits a security warning)
 **Best for:** Government forms, insurance applications, contract signing
 
 #### 5. kiosk - Public Terminal
@@ -720,7 +754,7 @@ dist/your_app/
 
 ## PDF.js Version
 
-This package bundles PDF.js version **6.4.299 Legacy** (Apache License 2.0).
+This package bundles PDF.js version **6.5.438 Legacy** (Apache License 2.0).
 
 ## License
 
@@ -756,6 +790,25 @@ Contributions are welcome! Please open an issue or pull request on GitHub.
 - **Documentation**: Full API documentation available in source code
 
 ## Changelog
+
+### v1.5.0 (2026-12-22)
+
+#### Security
+- **Fixed: the internal web view could run untrusted pages with JavaScript and local file access.** `_setup_web_view` left `JavascriptEnabled` and `LocalContentCanAccessFileUrls` at Qt's defaults (both on), and `acceptNavigationRequest` accepted every `file://` URL. A host application that showed other files in `backend.web_view` (as openXJV did for HTML attachments) let those files read any local file and send it out over a WebSocket. The page also received the injected QWebChannel bridge (clipboard, print handler, save dialog). The web view now only shows the bundled PDF.js viewer. Thanks to [kta1kri](https://github.com/kta1kri) for reporting this issue.
+- The Python bridge ignores calls from any page other than the PDF.js viewer, and the bridge scripts are injected only into the viewer.
+- New request interceptor: blocks `http`/`https`/`ws`/`wss`/`ftp` while `block_remote_content=True` (WebSockets were not blocked before) and limits `file://` requests to PDF.js and the loaded PDF.
+- JavaScript embedded in PDF documents is no longer executed by default (PDF.js `enableScripting`).
+- Unneeded browser features are switched off: plugins, Chromium's PDF viewer, clipboard reading by scripts (`JavascriptCanPaste`; writing stays on for PDF.js "copy all"), window opening, screen capture, DNS prefetch, hyperlink auditing, insecure content; fullscreen only with `presentation_mode=True`. All permission requests are denied.
+
+#### New Options (`PDFSecurityConfig`)
+- `allow_foreign_pages` (default `False`), `restrict_file_access` (default `True`), `enable_pdf_scripting` (default `False`; the `form` preset enables it). Each option that weakens the defaults triggers a `UserWarning` when the viewer is created. `weakened_options()` and `warn_if_weakened()` are new as well.
+
+#### Breaking Changes
+- `viewer.backend.web_view.setUrl()` with anything other than the PDF.js viewer is refused (`error_occurred` reports it). Show other files in a separate, locked-down `QWebEngineView`, or set `allow_foreign_pages=True` for trusted content only.
+- PDF forms that rely on embedded JavaScript need `enable_pdf_scripting=True` or the `form` preset.
+
+#### PDF.js
+- PDF.js updated to **6.5.438 legacy** (from 6.4.299). Drop-in update: the viewer layout and every API, event and element the widget hooks into are unchanged. New in the bundle: `build/pdf.renderer.mjs` for PDF.js' optional worker rendering (`disableWorkerRendering`, off by default and left off) and the QuickJS license files for the scripting sandbox
 
 ### v1.4.0 (2026-10-11)
 

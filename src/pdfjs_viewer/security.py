@@ -1,14 +1,16 @@
 """Security manager for QWebEngineView and PDF viewer."""
 
+import os
 import platform
 import subprocess
-from typing import Optional
+from typing import Callable, Iterable, Optional
 
 from PySide6.QtCore import QUrl
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
     QWebEngineProfile,
     QWebEngineSettings,
+    QWebEngineUrlRequestInterceptor,
 )
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QMessageBox
@@ -64,6 +66,149 @@ def _open_url_safely(url: QUrl, handler=None) -> None:
         QDesktopServices.openUrl(url)
 
 
+def _norm_path(path: str) -> str:
+    """Normalise a file system path for prefix comparisons."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _is_within(path: str, root: str) -> bool:
+    """True if ``path`` equals ``root`` or lies below it (both normalised)."""
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        # Different drives on Windows
+        return False
+
+
+# Schemes the viewer page may always request (no network, no file system).
+_INTERNAL_SCHEMES = frozenset({"data", "blob", "qrc", "about"})
+# Schemes that reach the network.
+_REMOTE_SCHEMES = frozenset({"http", "https", "ws", "wss", "ftp"})
+
+
+class PDFRequestInterceptor(QWebEngineUrlRequestInterceptor):
+    """Blocks every request of the viewer page that PDF.js does not need.
+
+    - http(s)/ws(s)/ftp: blocked while ``block_remote_content`` is True.
+      WebSocket handshakes are covered as well; they are not subject to
+      LocalContentCanAccessRemoteUrls.
+    - file://: with ``restrict_file_access`` only the PDF.js installation and
+      the files registered via :meth:`set_allowed_files` may be read.
+    - data:, blob:, qrc:, about: always allowed.
+    - any other scheme: blocked.
+    """
+
+    def __init__(self, security_config, pdfjs_root: Optional[str] = None, parent=None):
+        super().__init__(parent)
+        self._config = security_config
+        self._roots = []
+        if pdfjs_root:
+            self._roots.append(_norm_path(str(pdfjs_root)))
+        self._allowed_files = set()
+
+    def set_allowed_files(self, paths: Iterable[str]) -> None:
+        """Replace the set of individual files (e.g. the loaded PDF) the page may read."""
+        self._allowed_files = {_norm_path(str(p)) for p in paths if p}
+
+    def is_file_allowed(self, local_path: str) -> bool:
+        """Check whether the viewer page may read ``local_path``."""
+        if not self._config.restrict_file_access:
+            return True
+        path = _norm_path(local_path)
+        if path in self._allowed_files:
+            return True
+        return any(_is_within(path, root) for root in self._roots)
+
+    def interceptRequest(self, info):
+        url = info.requestUrl()
+        scheme = url.scheme().lower()
+        if scheme in _INTERNAL_SCHEMES:
+            return
+        if scheme == "file":
+            if not self.is_file_allowed(url.toLocalFile()):
+                info.block(True)
+            return
+        if scheme in _REMOTE_SCHEMES and not self._config.block_remote_content:
+            return
+        info.block(True)
+
+
+def apply_hardened_settings(settings: QWebEngineSettings, security_config,
+                            presentation_mode: bool = False) -> None:
+    """Configure QWebEngineSettings for the PDF.js viewer page.
+
+    Only what PDF.js needs stays enabled: JavaScript (the viewer is written in
+    JavaScript), local file access (the PDF is read via file:// - limited by
+    PDFRequestInterceptor), writing to the clipboard ("copy all") and canvas
+    readback. Everything else is switched off; scripts cannot read the clipboard.
+    Attributes unknown to the installed Qt version are skipped.
+    """
+    A = QWebEngineSettings.WebAttribute
+
+    def setattr_safe(name: str, value: bool) -> None:
+        attr = getattr(A, name, None)
+        if attr is not None:
+            settings.setAttribute(attr, value)
+
+    # Needed by PDF.js
+    # Clipboard *writing*: PDF.js "copy all" (Ctrl+A, Ctrl+C) uses
+    # navigator.clipboard.writeText(). Reading stays impossible:
+    # JavascriptCanPaste is off and permission requests are denied.
+    setattr_safe("JavascriptCanAccessClipboard", True)
+    setattr_safe("JavascriptEnabled", True)
+    setattr_safe("LocalContentCanAccessFileUrls", True)
+    setattr_safe("AutoLoadImages", True)
+    # Remote access from file:// pages only if remote content is wanted
+    setattr_safe("LocalContentCanAccessRemoteUrls", not security_config.block_remote_content)
+    # Presentation mode needs the Fullscreen API
+    setattr_safe("FullScreenSupportEnabled", bool(presentation_mode))
+
+    # Not needed - switched off
+    for name in (
+        "PluginsEnabled",
+        "PdfViewerEnabled",              # Chromium's own PDF viewer
+        "JavascriptCanOpenWindows",
+        "JavascriptCanPaste",            # no clipboard reading by scripts
+        "AllowWindowActivationFromJavaScript",
+        "LocalStorageEnabled",
+        "WebGLEnabled",
+        "Accelerated2dCanvasEnabled",
+        "ScreenCaptureEnabled",
+        "AllowRunningInsecureContent",
+        "AllowGeolocationOnInsecureOrigins",
+        "HyperlinkAuditingEnabled",
+        "DnsPrefetchEnabled",
+        "NavigateOnDropEnabled",
+        "ErrorPageEnabled",
+        "AutoLoadIconsForPage",
+    ):
+        setattr_safe(name, False)
+    setattr_safe("WebRTCPublicInterfacesOnly", True)
+    setattr_safe("PlaybackRequiresUserGesture", True)
+
+
+def deny_all_permissions(page: QWebEnginePage) -> None:
+    """Deny every permission request (camera, microphone, geolocation, ...)."""
+    # Qt >= 6.8
+    if hasattr(page, "permissionRequested"):
+        def _deny(permission):
+            try:
+                permission.deny()
+            except Exception:
+                pass
+        page.permissionRequested.connect(_deny)
+    # Older Qt versions
+    elif hasattr(page, "featurePermissionRequested"):
+        def _deny_feature(origin, feature):
+            try:
+                page.setFeaturePermission(
+                    origin, feature,
+                    QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
+            except Exception:
+                pass
+        page.featurePermissionRequested.connect(_deny_feature)
+
+
 class PDFWebEnginePage(QWebEnginePage):
     """Custom QWebEnginePage with security controls and link handling."""
 
@@ -83,6 +228,11 @@ class PDFWebEnginePage(QWebEnginePage):
         super().__init__(profile, parent)
         self.security_config = security_config
         self._parent_widget = parent
+        # Set by the backend: returns True for the bundled PDF.js viewer URL.
+        self.is_viewer_url: Optional[Callable[[QUrl], bool]] = None
+        # Set by the backend: called with the URL of a blocked navigation.
+        self.on_navigation_blocked: Optional[Callable[[QUrl], None]] = None
+        deny_all_permissions(self)
 
     def javaScriptConfirm(self, securityOrigin: QUrl, msg: str) -> bool:
         """Intercept JavaScript confirm dialogs including beforeunload.
@@ -124,17 +274,31 @@ class PDFWebEnginePage(QWebEnginePage):
         """
         scheme = url.scheme().lower()
 
-        # Always allow file:// URLs for local PDFs
-        if scheme == "file":
-            return True
-
-        # Allow data: URLs (used by PDF.js)
-        if scheme == "data":
-            return True
-
-        # Allow blob: URLs (used by PDF.js for rendering)
-        if scheme == "blob":
-            return True
+        if self.security_config.allow_foreign_pages:
+            # Legacy behaviour (< 1.5.0) - see warning in PDFSecurityConfig
+            if scheme in ("file", "data", "blob"):
+                return True
+        else:
+            if scheme == "about":
+                return True
+            if is_main_frame:
+                # The main frame may only show the bundled PDF.js viewer.
+                if scheme == "file" and self.is_viewer_url is not None \
+                        and self.is_viewer_url(url):
+                    return True
+            elif scheme in ("data", "blob"):
+                # Sub frames created by PDF.js itself
+                return True
+            elif scheme == "file" and self.is_viewer_url is not None \
+                    and self.is_viewer_url(url):
+                return True
+            is_link = nav_type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked
+            if not (is_link and scheme in self.security_config.allowed_protocols):
+                # Everything except a clicked external link is blocked; a
+                # clicked link is handled below and never opens in place.
+                if self.on_navigation_blocked is not None:
+                    self.on_navigation_blocked(url)
+                return False
 
         # Handle allowed protocol links
         if scheme in self.security_config.allowed_protocols:
@@ -214,6 +378,7 @@ class PDFSecurityManager:
         """
         self.config = security_config or PDFSecurityConfig()
         self.profile: Optional[QWebEngineProfile] = None
+        self.interceptor: Optional[PDFRequestInterceptor] = None
 
     def configure_profile(self) -> QWebEngineProfile:
         """Create and configure QWebEngineProfile with security settings.
@@ -230,55 +395,12 @@ class PDFSecurityManager:
         # Disable persistent storage
         profile.setPersistentStoragePath("")
 
-        # Configure settings
-        settings = profile.settings()
+        # Only what PDF.js needs; everything else switched off
+        apply_hardened_settings(profile.settings(), self.config)
 
-        # JavaScript is required for PDF.js
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.JavascriptEnabled,
-            True
-        )
-
-        # Local content access
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
-            True  # Required for loading local PDFs
-        )
-
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
-            not self.config.block_remote_content
-        )
-
-        # Disable plugins
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.PluginsEnabled,
-            False
-        )
-
-        # Allow images (needed for PDF rendering)
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.AutoLoadImages,
-            True
-        )
-
-        # Disable WebGL (not needed for PDF.js)
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.WebGLEnabled,
-            False
-        )
-
-        # Enable PDF.js to use web workers
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.LocalStorageEnabled,
-            False  # Disabled for security
-        )
-
-        # Disable fullscreen (presentation mode can be controlled separately)
-        settings.setAttribute(
-            QWebEngineSettings.WebAttribute.FullScreenSupportEnabled,
-            True  # Allow for presentation mode
-        )
+        # Block remote requests and restrict local file access
+        self.interceptor = PDFRequestInterceptor(self.config, parent=profile)
+        profile.setUrlRequestInterceptor(self.interceptor)
 
         self.profile = profile
         return profile
@@ -312,9 +434,11 @@ class PDFSecurityManager:
         """
         scheme = url.scheme().lower()
 
-        # Allow local files
+        # Local files: subject to restrict_file_access
         if scheme == "file":
-            return True
+            if self.interceptor is not None:
+                return self.interceptor.is_file_allowed(url.toLocalFile())
+            return not self.config.restrict_file_access
 
         # Allow data and blob URLs
         if scheme in ["data", "blob"]:

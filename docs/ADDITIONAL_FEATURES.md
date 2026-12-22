@@ -443,3 +443,36 @@ Potential future additions:
 ---
 
 *Last updated: 2026-01-09*
+
+## Security Model (since 1.5.0)
+
+The viewer embeds PDF.js in a `QWebEngineView`. PDF.js needs JavaScript and must read the PDF through a `file://` URL. Everything else is switched off or restricted, so that a malicious PDF, or content wrongly loaded into the view, cannot reach the user's files or the network.
+
+| Layer | What it does | Option to relax it (each emits a `UserWarning`) |
+| ----- | ------------ | ----------------------------------------------- |
+| Navigation lock (`PDFWebEnginePage.acceptNavigationRequest`) | The main frame only shows the bundled `viewer.html`; refused navigations are reported via `error_occurred` | `allow_foreign_pages=True` |
+| Bridge trust check (`PDFJavaScriptBridge`) | Slots ignore calls unless the PDF.js viewer is shown; bridge scripts are injected only into the viewer | follows `allow_foreign_pages` (foreign pages never get the bridge) |
+| Request interceptor (`PDFRequestInterceptor`) | Blocks `http`, `https`, `ws`, `wss`, `ftp`; `file://` limited to PDF.js and the loaded PDF; other schemes blocked | `block_remote_content=False`, `restrict_file_access=False` |
+| PDF.js options (document-creation script) | `enableScripting=false`: JavaScript in PDF documents is not run | `enable_pdf_scripting=True` (enabled by the `form` preset) |
+| Web settings (`apply_hardened_settings`) | Plugins, Chromium PDF viewer, WebGL, accelerated canvas, LocalStorage, clipboard reading (`JavascriptCanPaste`), window opening/activation, screen capture, insecure content, DNS prefetch, hyperlink auditing, error pages, drop navigation off; fullscreen only for presentation mode. Clipboard writing stays on (PDF.js "copy all"); reading is impossible because `JavascriptCanPaste` is off and permissions are denied | – |
+| Permissions | Every permission request (camera, microphone, geolocation, notifications, ...) is denied | – |
+
+### Do not reuse the web view for other content
+
+Up to 1.4.0 host applications could call `viewer.backend.web_view.setUrl()` to show their own files, e.g. HTML or images. Such pages ran with JavaScript and local file access, could open WebSocket connections and could call the Python bridge. Since 1.5.0 this is refused. To display other file types, use a separate view:
+
+```python
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
+from PySide6.QtWebEngineWidgets import QWebEngineView
+
+profile = QWebEngineProfile(parent)          # off-the-record, nothing on disk
+view = QWebEngineView(parent)
+view.setPage(QWebEnginePage(profile, view))
+s = view.settings()
+s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
+s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False)
+s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
+s.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, False)
+# Also install a QWebEngineUrlRequestInterceptor that blocks http(s)/ws(s),
+# because WebSockets are not covered by LocalContentCanAccessRemoteUrls.
+```

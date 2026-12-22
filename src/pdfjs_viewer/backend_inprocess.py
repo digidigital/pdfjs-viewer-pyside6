@@ -24,7 +24,12 @@ from ._platform_utils import _get_clean_subprocess_env
 from .print_utils import get_temp_file_manager
 from .print_manager import PrintManager
 from .resources import PDFResourceManager
-from .security import PDFSecurityManager
+from .security import (
+    PDFSecurityManager,
+    PDFRequestInterceptor,
+    apply_hardened_settings,
+    _norm_path,
+)
 from .ui_translations import get_translations
 from .print_translations import get_translation
 from .unsaved_changes_dialog import UnsavedChangesDialog
@@ -100,6 +105,9 @@ class InProcessBackend(ViewerBackend):
         self.tr = None
         self._page: Optional['PDFWebEnginePage'] = None  # Track page for proper cleanup
         self._profile: Optional['QWebEngineProfile'] = None  # Track profile for proper cleanup
+        self._interceptor: Optional[PDFRequestInterceptor] = None  # Request filter
+        self._viewer_path_norm: Optional[str] = None  # Normalised path of viewer.html
+        self._navigation_blocked = False  # Next loadFinished(False) stems from a blocked navigation
 
         self._current_pdf_url: Optional[str] = None
         self._current_pdf_directory: Optional[str] = None  # Directory of loaded PDF
@@ -144,6 +152,9 @@ class InProcessBackend(ViewerBackend):
         self.resource_manager = PDFResourceManager(pdfjs_path)
         self.security_manager = PDFSecurityManager(self.config.security)
 
+        # Warn about every security option that weakens the defaults
+        self.config.security.warn_if_weakened()
+
         # Load UI translations
         self.tr = get_translations()
 
@@ -167,6 +178,15 @@ class InProcessBackend(ViewerBackend):
         # would accumulate orphaned directories on every start.
         profile = QWebEngineProfile(self.parent())
 
+        # Request filter: no remote requests (incl. WebSockets) and file://
+        # access limited to the PDF.js installation and the loaded PDF.
+        self._interceptor = PDFRequestInterceptor(
+            self.config.security,
+            pdfjs_root=str(self.resource_manager.get_pdfjs_path()),
+            parent=profile,
+        )
+        profile.setUrlRequestInterceptor(self._interceptor)
+
         # Create secure page with profile
         secure_page = self.security_manager.create_page(profile=profile, parent=self.parent())
 
@@ -174,20 +194,28 @@ class InProcessBackend(ViewerBackend):
         self._page = secure_page
         self._profile = profile
 
-        # Configure WebEngine settings for stability
-        settings = secure_page.settings()
+        # The main frame may only show the bundled viewer (unless
+        # allow_foreign_pages is set), see PDFWebEnginePage.acceptNavigationRequest.
+        self._viewer_path_norm = _norm_path(
+            self.resource_manager.get_viewer_url().toLocalFile())
+        secure_page.is_viewer_url = self._is_viewer_url
+        secure_page.on_navigation_blocked = self._on_navigation_blocked
 
-        # Disable crash-prone features
-        settings.setAttribute(QWebEngineSettings.WebAttribute.WebGLEnabled, False)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.Accelerated2dCanvasEnabled, False)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, False)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, False)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.AutoLoadIconsForPage, False)
-
+        # Only what PDF.js needs stays enabled. WebGL, accelerated 2D canvas,
+        # plugins, LocalStorage etc. are switched off; this also covers the
+        # crash-prone features that used to be disabled here.
         # PDF.js gates its presentation-mode button - and the PDFPresentationMode
         # instance behind it - on document.fullscreenEnabled, which QtWebEngine
-        # reports as false unless fullscreen support is enabled explicitly.
-        settings.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+        # reports as false unless fullscreen support is enabled explicitly;
+        # it is therefore enabled only if presentation mode is configured.
+        apply_hardened_settings(
+            secure_page.settings(),
+            self.config.security,
+            presentation_mode=self.config.features.presentation_mode,
+        )
+
+        # PDF.js options that must be set before the viewer initialises
+        self._install_viewer_options_script(secure_page)
 
         # Create web view
         self.web_view = CustomWebEngineView(
@@ -220,14 +248,69 @@ class InProcessBackend(ViewerBackend):
             request: QWebEngineFullScreenRequest to accept.
         """
         try:
-            request.accept()
+            if request.toggleOn() and not self.config.features.presentation_mode:
+                request.reject()
+            else:
+                request.accept()
         except RuntimeError:
             # Page or request already destroyed during shutdown
             pass
 
+    def _is_viewer_url(self, url: QUrl) -> bool:
+        """True if ``url`` points to the bundled PDF.js viewer (query/fragment ignored)."""
+        if self._viewer_path_norm is None or not url.isLocalFile():
+            return False
+        return _norm_path(url.toLocalFile()) == self._viewer_path_norm
+
+    def _is_viewer_shown(self) -> bool:
+        """True while the web view shows the bundled PDF.js viewer."""
+        return self.web_view is not None and self._is_viewer_url(self.web_view.url())
+
+    def _on_navigation_blocked(self, url: QUrl):
+        """Report a navigation that the security policy refused."""
+        self._navigation_blocked = True
+        self.error_occurred.emit(
+            f"Navigation blocked by security policy: {url.toString()}")
+
+    def _set_allowed_files(self, *paths):
+        """Allow the viewer page to read exactly these files (plus PDF.js itself)."""
+        if self._interceptor is not None:
+            self._interceptor.set_allowed_files(str(p) for p in paths if p)
+
+    def _install_viewer_options_script(self, page):
+        """Set PDF.js AppOptions before the viewer initialises.
+
+        PDF.js reads its options when it starts; runJavaScript() after
+        loadFinished is too late. A QWebEngineScript injected at document
+        creation registers a listener for PDF.js' "webviewerloaded" event,
+        which fires before PDFViewerApplication.run().
+        """
+        from PySide6.QtWebEngineCore import QWebEngineScript
+
+        options = {
+            # JavaScript embedded in PDF documents (form logic)
+            "enableScripting": bool(self.config.security.enable_pdf_scripting),
+        }
+        source = (
+            "(function(){var o=%s;"
+            "document.addEventListener('webviewerloaded',function(){"
+            "try{for(var k in o){window.PDFViewerApplicationOptions.set(k,o[k]);}}"
+            "catch(e){console.error('pdfjs_viewer options: '+e);}"
+            "});})();" % json.dumps(options)
+        )
+        script = QWebEngineScript()
+        script.setName("pdfjs_viewer_options")
+        script.setSourceCode(source)
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        script.setRunsOnSubFrames(False)
+        page.scripts().insert(script)
+
     def _setup_bridge(self):
         """Setup QWebChannel bridge for JavaScript-Python communication."""
         self.bridge = PDFJavaScriptBridge(self.parent())
+        # Calls from pages other than the bundled viewer are ignored
+        self.bridge.set_trust_check(self._is_viewer_shown)
 
         # Connect bridge signals to backend signals
         self.bridge.save_requested.connect(self._on_save_requested)
@@ -276,7 +359,18 @@ class InProcessBackend(ViewerBackend):
             ok: True if page loaded successfully.
         """
         if not ok:
+            if self._navigation_blocked:
+                # Refused by the security policy - already reported, viewer unchanged
+                self._navigation_blocked = False
+                return
             self.error_occurred.emit("Failed to load PDF.js viewer")
+            return
+        self._navigation_blocked = False
+
+        # Inject the bridge and helper scripts only into the bundled viewer.
+        # A foreign page (only possible with allow_foreign_pages=True) must
+        # never get access to the Python bridge.
+        if not self._is_viewer_shown():
             return
 
         # First, inject Qt's qwebchannel.js
@@ -600,6 +694,8 @@ class InProcessBackend(ViewerBackend):
             pdf_url = QUrl.fromLocalFile(str(path))
 
         self._current_pdf_url = pdf_url.toString()
+        # The viewer page may read this PDF and nothing else outside PDF.js
+        self._set_allowed_files(pdf_url.toLocalFile())
 
         # Reset annotation tracker for the new document
         # Use file path hash as document identifier
@@ -720,6 +816,8 @@ class InProcessBackend(ViewerBackend):
             # Create file URL
             pdf_url = QUrl.fromLocalFile(str(temp_path))
             self._current_pdf_url = pdf_url.toString()
+            # The viewer page may read this PDF and nothing else outside PDF.js
+            self._set_allowed_files(pdf_url.toLocalFile())
 
             # Reset annotation tracker for the new document
             # Use content hash as document identifier for bytes
@@ -768,6 +866,7 @@ class InProcessBackend(ViewerBackend):
         self._current_pdf_url = None
         self._original_pdf_path = None
         self._current_pdf_directory = None
+        self._set_allowed_files()
 
         # Reset annotation tracker since we're leaving the document
         self._annotation_tracker.reset()

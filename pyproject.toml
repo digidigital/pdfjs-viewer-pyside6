@@ -1,20 +1,20 @@
 [build-system]
-requires = ["setuptools>=65.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdfjs-viewer-pyside6"
-version = "1.4.0"
+version = "1.5.0"
 description = "PDF.js-based PDF viewer widget for PySide6 with annotation support"
 readme = "README.md"
 authors = [
     {name = "Björn Seipel", email = "support@digidigital.de"}
 ]
-license = {text = "LGPL-3.0-or-later"}
+license = "LGPL-3.0-or-later"
+license-files = ["LICENSE", "LICENSE_NOTICE.md"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: GNU Lesser General Public License v3 or later (LGPLv3+)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -40,6 +40,7 @@ dev = [
     "black>=26.10.1",
     "mypy>=2.4.0",
     "pyinstaller>=6.22.3",
+    "pytest>=8.0",
 ]
 
 [project.urls]
